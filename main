@@ -1,0 +1,605 @@
+import argparse
+import json
+from pathlib import Path
+from typing import List, Tuple
+from urllib.request import urlretrieve
+
+import cv2
+import numpy as np
+import tensorflow as tf
+
+
+DETECTOR_FILES = {
+	"deploy.prototxt": "https://raw.githubusercontent.com/opencv/opencv/master/samples/dnn/face_detector/deploy.prototxt",
+	"res10_300x300_ssd_iter_140000_fp16.caffemodel": "https://raw.githubusercontent.com/opencv/opencv_3rdparty/dnn_samples_face_detector_20170830/res10_300x300_ssd_iter_140000_fp16.caffemodel",
+}
+
+
+def ensure_face_detector(model_dir: Path) -> Tuple[Path, Path]:
+	model_dir.mkdir(parents=True, exist_ok=True)
+
+	for filename, url in DETECTOR_FILES.items():
+		file_path = model_dir / filename
+		if not file_path.exists():
+			print(f"Downloading detector file: {filename}")
+			urlretrieve(url, file_path)
+
+	proto = model_dir / "deploy.prototxt"
+	weights = model_dir / "res10_300x300_ssd_iter_140000_fp16.caffemodel"
+	return proto, weights
+
+
+def load_face_detector(model_dir: Path) -> cv2.dnn.Net:
+	proto, weights = ensure_face_detector(model_dir)
+	return cv2.dnn.readNetFromCaffe(str(proto), str(weights))
+
+
+def detect_faces(frame: np.ndarray, net: cv2.dnn.Net, threshold: float) -> List[Tuple[int, int, int, int, float]]:
+	h, w = frame.shape[:2]
+	blob = cv2.dnn.blobFromImage(
+		cv2.resize(frame, (300, 300)),
+		scalefactor=1.0,
+		size=(300, 300),
+		mean=(104.0, 177.0, 123.0),
+	)
+	net.setInput(blob)
+	detections = net.forward()
+
+	faces = []
+	for i in range(detections.shape[2]):
+		confidence = float(detections[0, 0, i, 2])
+		if confidence < threshold:
+			continue
+
+		x1, y1, x2, y2 = detections[0, 0, i, 3:7] * np.array([w, h, w, h])
+		x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
+
+		x1 = max(0, x1)
+		y1 = max(0, y1)
+		x2 = min(w - 1, x2)
+		y2 = min(h - 1, y2)
+
+		if x2 <= x1 or y2 <= y1:
+			continue
+
+		faces.append((x1, y1, x2, y2, confidence))
+
+	return faces
+
+
+def build_classifier(num_classes: int, image_size: int) -> tf.keras.Model:
+	inputs = tf.keras.Input(shape=(image_size, image_size, 3))
+	x = tf.keras.applications.mobilenet_v2.preprocess_input(inputs)
+
+	base = tf.keras.applications.MobileNetV2(
+		input_shape=(image_size, image_size, 3),
+		include_top=False,
+		weights="imagenet",
+	)
+	base.trainable = False
+
+	x = base(x, training=False)
+	x = tf.keras.layers.GlobalAveragePooling2D()(x)
+	x = tf.keras.layers.Dropout(0.25)(x)
+	outputs = tf.keras.layers.Dense(num_classes, activation="softmax")(x)
+
+	model = tf.keras.Model(inputs, outputs)
+	model.compile(
+		optimizer=tf.keras.optimizers.Adam(learning_rate=1e-3),
+		loss="sparse_categorical_crossentropy",
+		metrics=["accuracy"],
+	)
+	return model
+
+
+def train_classifier(dataset_dir: Path, output_dir: Path, epochs: int, image_size: int) -> None:
+	if not dataset_dir.exists():
+		raise FileNotFoundError(f"Dataset folder not found: {dataset_dir}")
+
+	output_dir.mkdir(parents=True, exist_ok=True)
+	batch_size = 32
+
+	train_ds = tf.keras.utils.image_dataset_from_directory(
+		dataset_dir,
+		validation_split=0.2,
+		subset="training",
+		seed=42,
+		image_size=(image_size, image_size),
+		batch_size=batch_size,
+	)
+	val_ds = tf.keras.utils.image_dataset_from_directory(
+		dataset_dir,
+		validation_split=0.2,
+		subset="validation",
+		seed=42,
+		image_size=(image_size, image_size),
+		batch_size=batch_size,
+	)
+
+	class_names = train_ds.class_names
+	num_classes = len(class_names)
+	print(f"Classes found: {class_names}")
+
+	autotune = tf.data.AUTOTUNE
+	train_ds = train_ds.cache().shuffle(1000).prefetch(buffer_size=autotune)
+	val_ds = val_ds.cache().prefetch(buffer_size=autotune)
+
+	model = build_classifier(num_classes=num_classes, image_size=image_size)
+
+	checkpoint_path = output_dir / "best_classifier.weights.h5"
+	callbacks = [
+		tf.keras.callbacks.ModelCheckpoint(
+			filepath=str(checkpoint_path),
+			monitor="val_accuracy",
+			save_best_only=True,
+			save_weights_only=True,
+			verbose=1,
+		),
+		tf.keras.callbacks.EarlyStopping(
+			monitor="val_accuracy",
+			patience=3,
+			restore_best_weights=True,
+			verbose=1,
+		),
+	]
+
+	model.fit(train_ds, validation_data=val_ds, epochs=epochs, callbacks=callbacks)
+
+	model_path = output_dir / "face_classifier.keras"
+	model.save(model_path)
+
+	labels_path = output_dir / "labels.json"
+	labels_path.write_text(json.dumps(class_names, indent=2), encoding="utf-8")
+
+	print(f"Model saved to: {model_path}")
+	print(f"Labels saved to: {labels_path}")
+
+
+def preprocess_face(crop_bgr: np.ndarray, image_size: int) -> np.ndarray:
+	rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+	resized = cv2.resize(rgb, (image_size, image_size))
+	arr = resized.astype(np.float32)
+	return np.expand_dims(arr, axis=0)
+
+
+def predict_face_label(
+	model: tf.keras.Model,
+	labels: List[str],
+	face_crop: np.ndarray,
+	image_size: int,
+	min_class_confidence: float,
+) -> Tuple[str, float]:
+	probs = model.predict(preprocess_face(face_crop, image_size), verbose=0)[0]
+	best_idx = int(np.argmax(probs))
+	confidence = float(probs[best_idx])
+	if confidence >= min_class_confidence:
+		return labels[best_idx], confidence
+	return "Unknown", confidence
+
+
+def draw_face_box(
+	frame: np.ndarray,
+	bbox: Tuple[int, int, int, int],
+	label: str,
+	confidence: float,
+) -> None:
+	x1, y1, x2, y2 = bbox
+	color = (40, 210, 40) if label != "Unknown" else (30, 30, 230)
+	text = f"{label} ({confidence * 100:.1f}%)"
+	cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+	cv2.putText(frame, text, (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+
+
+def capture_dataset(
+	person_name: str,
+	output_dir: Path,
+	detector_dir: Path,
+	camera_index: int,
+	num_images: int,
+	detection_threshold: float,
+	min_face_size: int,
+) -> None:
+	person_dir = output_dir / person_name
+	person_dir.mkdir(parents=True, exist_ok=True)
+
+	detector = load_face_detector(detector_dir)
+	cap = cv2.VideoCapture(camera_index)
+	if not cap.isOpened():
+		raise RuntimeError(f"Could not open camera index: {camera_index}")
+
+	saved = 0
+	print("Press 's' to save a detected face | Press 'q' to quit")
+
+	while True:
+		ok, frame = cap.read()
+		if not ok:
+			break
+
+		faces = detect_faces(frame, detector, detection_threshold)
+		largest_face = None
+		if faces:
+			largest_face = max(faces, key=lambda f: (f[2] - f[0]) * (f[3] - f[1]))
+			x1, y1, x2, y2, conf = largest_face
+			cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 220, 220), 2)
+			cv2.putText(
+				frame,
+				f"Face {conf * 100:.1f}%",
+				(x1, max(20, y1 - 8)),
+				cv2.FONT_HERSHEY_SIMPLEX,
+				0.6,
+				(0, 220, 220),
+				2,
+			)
+
+		cv2.putText(
+			frame,
+			f"Person: {person_name} | Saved: {saved}/{num_images} | s:save q:quit",
+			(10, 28),
+			cv2.FONT_HERSHEY_SIMPLEX,
+			0.65,
+			(255, 255, 255),
+			2,
+		)
+
+		cv2.imshow("Dataset Capture", frame)
+		key = cv2.waitKey(1) & 0xFF
+
+		if key == ord("q"):
+			break
+		if key == ord("s") and largest_face is not None:
+			x1, y1, x2, y2, _ = largest_face
+			crop = frame[y1:y2, x1:x2]
+			if crop.size == 0:
+				continue
+			if min(crop.shape[:2]) < min_face_size:
+				print("Face too small, move closer to the camera.")
+				continue
+
+			img_path = person_dir / f"{person_name}_{saved + 1:04d}.jpg"
+			cv2.imwrite(str(img_path), crop)
+			saved += 1
+			print(f"Saved: {img_path}")
+			if saved >= num_images:
+				print("Target number of images reached.")
+				break
+
+	cap.release()
+	cv2.destroyAllWindows()
+
+
+def run_on_media(
+	model_path: Path,
+	labels_path: Path,
+	detector_dir: Path,
+	source_path: Path,
+	output_path: Path | None,
+	detection_threshold: float,
+	min_class_confidence: float,
+	image_size: int,
+	show_window: bool,
+) -> None:
+	if not model_path.exists():
+		raise FileNotFoundError(f"Model file not found: {model_path}")
+	if not labels_path.exists():
+		raise FileNotFoundError(f"Labels file not found: {labels_path}")
+	if not source_path.exists():
+		raise FileNotFoundError(f"Source file not found: {source_path}")
+
+	model = tf.keras.models.load_model(model_path)
+	labels = json.loads(labels_path.read_text(encoding="utf-8"))
+	detector = load_face_detector(detector_dir)
+
+	ext = source_path.suffix.lower()
+	image_ext = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+	if ext in image_ext:
+		frame = cv2.imread(str(source_path))
+		if frame is None:
+			raise RuntimeError(f"Could not read image: {source_path}")
+
+		faces = detect_faces(frame, detector, detection_threshold)
+		for x1, y1, x2, y2, _ in faces:
+			face_crop = frame[y1:y2, x1:x2]
+			if face_crop.size == 0:
+				continue
+			label, confidence = predict_face_label(
+				model,
+				labels,
+				face_crop,
+				image_size,
+				min_class_confidence,
+			)
+			draw_face_box(frame, (x1, y1, x2, y2), label, confidence)
+
+		if output_path is not None:
+			output_path.parent.mkdir(parents=True, exist_ok=True)
+			cv2.imwrite(str(output_path), frame)
+			print(f"Saved result image: {output_path}")
+
+		if show_window:
+			cv2.imshow("Image Recognition", frame)
+			cv2.waitKey(0)
+			cv2.destroyAllWindows()
+		return
+
+	cap = cv2.VideoCapture(str(source_path))
+	if not cap.isOpened():
+		raise RuntimeError(f"Could not open video file: {source_path}")
+
+	writer = None
+	if output_path is not None:
+		output_path.parent.mkdir(parents=True, exist_ok=True)
+		fps = cap.get(cv2.CAP_PROP_FPS)
+		if fps <= 0:
+			fps = 25.0
+		width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+		height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+		writer = cv2.VideoWriter(
+			str(output_path),
+			cv2.VideoWriter_fourcc(*"mp4v"),
+			fps,
+			(width, height),
+		)
+
+	while True:
+		ok, frame = cap.read()
+		if not ok:
+			break
+
+		faces = detect_faces(frame, detector, detection_threshold)
+		for x1, y1, x2, y2, _ in faces:
+			face_crop = frame[y1:y2, x1:x2]
+			if face_crop.size == 0:
+				continue
+			label, confidence = predict_face_label(
+				model,
+				labels,
+				face_crop,
+				image_size,
+				min_class_confidence,
+			)
+			draw_face_box(frame, (x1, y1, x2, y2), label, confidence)
+
+		if writer is not None:
+			writer.write(frame)
+
+		if show_window:
+			cv2.imshow("Video Recognition", frame)
+			if cv2.waitKey(1) & 0xFF == ord("q"):
+				break
+
+	cap.release()
+	if writer is not None:
+		writer.release()
+		print(f"Saved result video: {output_path}")
+	cv2.destroyAllWindows()
+
+
+def evaluate_model(
+	model_path: Path,
+	labels_path: Path,
+	dataset_dir: Path,
+	output_dir: Path,
+	image_size: int,
+) -> None:
+	if not model_path.exists():
+		raise FileNotFoundError(f"Model file not found: {model_path}")
+	if not labels_path.exists():
+		raise FileNotFoundError(f"Labels file not found: {labels_path}")
+	if not dataset_dir.exists():
+		raise FileNotFoundError(f"Dataset folder not found: {dataset_dir}")
+
+	output_dir.mkdir(parents=True, exist_ok=True)
+
+	model = tf.keras.models.load_model(model_path)
+	labels = json.loads(labels_path.read_text(encoding="utf-8"))
+
+	ds = tf.keras.utils.image_dataset_from_directory(
+		dataset_dir,
+		shuffle=False,
+		image_size=(image_size, image_size),
+		batch_size=32,
+	)
+
+	if list(ds.class_names) != list(labels):
+		print("Warning: labels.json differs from dataset class order. Using dataset order for metrics.")
+		labels = ds.class_names
+
+	probs = model.predict(ds, verbose=0)
+	y_pred = np.argmax(probs, axis=1)
+	y_true = np.concatenate([y.numpy() for _, y in ds], axis=0)
+
+	acc = float(np.mean(y_pred == y_true))
+	n_classes = len(labels)
+	cm = np.zeros((n_classes, n_classes), dtype=np.int32)
+	for t, p in zip(y_true, y_pred):
+		cm[int(t), int(p)] += 1
+
+	metrics = {
+		"accuracy": acc,
+		"num_samples": int(len(y_true)),
+		"num_classes": int(n_classes),
+		"labels": labels,
+	}
+
+	metrics_path = output_dir / "metrics.json"
+	metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+
+	cm_path = output_dir / "confusion_matrix.csv"
+	with cm_path.open("w", encoding="utf-8") as f:
+		f.write("label," + ",".join(labels) + "\n")
+		for i, row in enumerate(cm):
+			f.write(labels[i] + "," + ",".join(str(int(v)) for v in row) + "\n")
+
+	print(f"Accuracy: {acc * 100:.2f}%")
+	print(f"Metrics saved to: {metrics_path}")
+	print(f"Confusion matrix saved to: {cm_path}")
+
+
+def run_realtime(
+	model_path: Path,
+	labels_path: Path,
+	detector_dir: Path,
+	camera_index: int,
+	detection_threshold: float,
+	min_class_confidence: float,
+	image_size: int,
+) -> None:
+	if not model_path.exists():
+		raise FileNotFoundError(f"Model file not found: {model_path}")
+	if not labels_path.exists():
+		raise FileNotFoundError(f"Labels file not found: {labels_path}")
+
+	model = tf.keras.models.load_model(model_path)
+	labels = json.loads(labels_path.read_text(encoding="utf-8"))
+	detector = load_face_detector(detector_dir)
+
+	cap = cv2.VideoCapture(camera_index)
+	if not cap.isOpened():
+		raise RuntimeError(f"Could not open camera index: {camera_index}")
+
+	print("Press 'q' to quit.")
+
+	while True:
+		ok, frame = cap.read()
+		if not ok:
+			break
+
+		faces = detect_faces(frame, detector, detection_threshold)
+
+		for x1, y1, x2, y2, _ in faces:
+			face_crop = frame[y1:y2, x1:x2]
+			if face_crop.size == 0:
+				continue
+			label, confidence = predict_face_label(
+				model,
+				labels,
+				face_crop,
+				image_size,
+				min_class_confidence,
+			)
+			draw_face_box(frame, (x1, y1, x2, y2), label, confidence)
+
+		cv2.putText(
+			frame,
+			"Face Detection + Recognition | q: quit",
+			(10, 28),
+			cv2.FONT_HERSHEY_SIMPLEX,
+			0.65,
+			(255, 255, 255),
+			2,
+		)
+
+		cv2.imshow("Face Recognition", frame)
+		if cv2.waitKey(1) & 0xFF == ord("q"):
+			break
+
+	cap.release()
+	cv2.destroyAllWindows()
+
+
+def parse_args() -> argparse.Namespace:
+	parser = argparse.ArgumentParser(
+		description="TensorFlow face recognition project (detection + classification)"
+	)
+	subparsers = parser.add_subparsers(dest="command", required=True)
+
+	train_parser = subparsers.add_parser("train", help="Train face classifier")
+	train_parser.add_argument("--dataset-dir", type=Path, default=Path("dataset"))
+	train_parser.add_argument("--output-dir", type=Path, default=Path("artifacts"))
+	train_parser.add_argument("--epochs", type=int, default=8)
+	train_parser.add_argument("--image-size", type=int, default=160)
+
+	capture_parser = subparsers.add_parser("capture", help="Capture dataset images from webcam")
+	capture_parser.add_argument("--person", type=str, required=True)
+	capture_parser.add_argument("--output-dir", type=Path, default=Path("dataset"))
+	capture_parser.add_argument("--detector-dir", type=Path, default=Path("artifacts/face_detector"))
+	capture_parser.add_argument("--camera-index", type=int, default=0)
+	capture_parser.add_argument("--num-images", type=int, default=80)
+	capture_parser.add_argument("--det-threshold", type=float, default=0.60)
+	capture_parser.add_argument("--min-face-size", type=int, default=80)
+
+	realtime_parser = subparsers.add_parser("realtime", help="Run realtime face recognition")
+	realtime_parser.add_argument("--model-path", type=Path, default=Path("artifacts/face_classifier.keras"))
+	realtime_parser.add_argument("--labels-path", type=Path, default=Path("artifacts/labels.json"))
+	realtime_parser.add_argument("--detector-dir", type=Path, default=Path("artifacts/face_detector"))
+	realtime_parser.add_argument("--camera-index", type=int, default=0)
+	realtime_parser.add_argument("--det-threshold", type=float, default=0.60)
+	realtime_parser.add_argument("--cls-threshold", type=float, default=0.70)
+	realtime_parser.add_argument("--image-size", type=int, default=160)
+
+	media_parser = subparsers.add_parser("media", help="Run recognition on image or video file")
+	media_parser.add_argument("--source", type=Path, required=True)
+	media_parser.add_argument("--output", type=Path, default=None)
+	media_parser.add_argument("--show-window", action="store_true")
+	media_parser.add_argument("--model-path", type=Path, default=Path("artifacts/face_classifier.keras"))
+	media_parser.add_argument("--labels-path", type=Path, default=Path("artifacts/labels.json"))
+	media_parser.add_argument("--detector-dir", type=Path, default=Path("artifacts/face_detector"))
+	media_parser.add_argument("--det-threshold", type=float, default=0.60)
+	media_parser.add_argument("--cls-threshold", type=float, default=0.70)
+	media_parser.add_argument("--image-size", type=int, default=160)
+
+	eval_parser = subparsers.add_parser("evaluate", help="Evaluate classifier and export metrics")
+	eval_parser.add_argument("--model-path", type=Path, default=Path("artifacts/face_classifier.keras"))
+	eval_parser.add_argument("--labels-path", type=Path, default=Path("artifacts/labels.json"))
+	eval_parser.add_argument("--dataset-dir", type=Path, default=Path("dataset"))
+	eval_parser.add_argument("--output-dir", type=Path, default=Path("artifacts/evaluation"))
+	eval_parser.add_argument("--image-size", type=int, default=160)
+
+	return parser.parse_args()
+
+
+def main() -> None:
+	args = parse_args()
+
+	if args.command == "train":
+		train_classifier(
+			dataset_dir=args.dataset_dir,
+			output_dir=args.output_dir,
+			epochs=args.epochs,
+			image_size=args.image_size,
+		)
+	elif args.command == "capture":
+		capture_dataset(
+			person_name=args.person,
+			output_dir=args.output_dir,
+			detector_dir=args.detector_dir,
+			camera_index=args.camera_index,
+			num_images=args.num_images,
+			detection_threshold=args.det_threshold,
+			min_face_size=args.min_face_size,
+		)
+	elif args.command == "realtime":
+		run_realtime(
+			model_path=args.model_path,
+			labels_path=args.labels_path,
+			detector_dir=args.detector_dir,
+			camera_index=args.camera_index,
+			detection_threshold=args.det_threshold,
+			min_class_confidence=args.cls_threshold,
+			image_size=args.image_size,
+		)
+	elif args.command == "media":
+		run_on_media(
+			model_path=args.model_path,
+			labels_path=args.labels_path,
+			detector_dir=args.detector_dir,
+			source_path=args.source,
+			output_path=args.output,
+			detection_threshold=args.det_threshold,
+			min_class_confidence=args.cls_threshold,
+			image_size=args.image_size,
+			show_window=args.show_window,
+		)
+	elif args.command == "evaluate":
+		evaluate_model(
+			model_path=args.model_path,
+			labels_path=args.labels_path,
+			dataset_dir=args.dataset_dir,
+			output_dir=args.output_dir,
+			image_size=args.image_size,
+		)
+
+
+if __name__ == "__main__":
+	main()

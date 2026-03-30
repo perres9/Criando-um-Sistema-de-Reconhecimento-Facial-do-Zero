@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.venv/
+venv/
+
+# Local editor/system
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Sensitive or large local data (do not publish)
+dataset/
+artifacts/
+runs/
+logs/
+exports/
+
+# Personal media samples and outputs
+captures/
+private_samples/
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Jupyter artifacts
+.ipynb_checkpoints/
